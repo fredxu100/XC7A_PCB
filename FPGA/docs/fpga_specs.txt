@@ -1,0 +1,24 @@
+-------------------------
+BLACKBOX MODEL
+-------------------------
+
+INPUTS 
+- camera image inputs
+    - image data: camera frame from external MCU
+    - frame metadata: resolution, pixel format, frame ID
+- FPGA configuration  
+    - Processing configuration: CV/NN operations and params 
+        - ex. thresholding, sobel filtering, cnn inferencing
+        - changes active data and operating behavior of FPGA
+    - model data: pretrained model and parameters
+    - control commands: changes FPGA state
+        - set_config, load_model, get_status
+        - multiplexing different inputs into one channel
+- clock/reset
+
+OUTPUTS
+- CV results
+- NN results
+- Status
+- Error reports
+- Flow control
