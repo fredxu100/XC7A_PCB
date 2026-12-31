@@ -1,0 +1,134 @@
+FPGA ACCELERATOR - RECONFIGURABLE REGION
+RTL integration and verification notes
+Rev 0.1 - 12/31/2026
+
+1. WORKLOAD DESIGN
+------------------
+User logic can implement NN, CNN, CV or another image operation.
+Use the fixed processing interface in the specification.
+
+- Accept RGB888 pixels in row-major order using valid/ready.
+- Advance pixel counters and processing state only when the
+  relevant data transfer occurs.
+- Support input stalls and output backpressure.
+- Assert output valid when data is available, independently of
+  output ready; hold data and sidebands stable until accepted.
+- Use SOF/EOF as frame boundaries. Consume the complete frame.
+- Return exactly one framed result per frame; no unsolicited data.
+- Embed model weights and parameters at compile time.
+- Use only memory and computational resources within the region.
+- Verify results against a software reference before uploading.
+
+Do not assume the input frame is written to a random-access buffer
+by the static region. Build local buffers only if required.
+
+A data-dependent output length must be determined before emitting
+the header. A workload may use a local result buffer if necessary.
+The shell should check result length and final-word consistency.
+
+2. BUILD FLOW
+-------------
+1) Obtain the exact target shell design, partition definition,
+   interface wrapper and clock/timing constraints.
+2) Implement/simulate user RTL.
+3) Synthesize and implement it with the supplied DFX flow.
+4) Check utilization within the assigned partition, timing at the
+   selected clock, implementation DRCs and power estimates.
+5) Run Vivado DFX compatibility verification (pr_verify in the
+   standard full design flow).
+6) Generate the compatible partial bitstream.
+7) Test on the development board before releasing to the MCU team.
+
+A standalone RTL module or arbitrary full-device bitstream cannot
+be uploaded directly as a compatible workload. Device, static
+implementation, physical partition and boundary must match.
+
+3. STATIC REGION RESPONSIBILITIES
+----------------------------------
+- Parse and preprocess input to the fixed image format.
+- Manage one frame transaction at a time.
+- Check pixel count and SOF/EOF at the processing input boundary.
+- Implement async FIFO crossings including associated sidebands.
+- Check result framing and enforce backpressure.
+- Handle error responses, timeouts and processing reset.
+- Manage processing clocks and isolate sampling during updates.
+- Load compatible partial bitstreams and report status.
+
+Raw valid/ready signals must not be synchronized independently
+across unrelated domains. Use the corresponding async FIFO
+interfaces. Coordinate reset/flush across both FIFO domains.
+
+4. RECONFIGURATION CONTROLLER
+-----------------------------
+Proposed state sequence (state names are not mandated):
+
+  RUN -> QUIESCE -> ISOLATE -> LOAD -> CHECK
+      -> INITIALIZE -> RUN
+                failure at any point -> FAULT
+
+QUIESCE: block new transactions, wait for current result to finish.
+If the current transaction cannot complete, use timeout and
+processing abort/reset before continuing with reconfiguration.
+
+ISOLATE: prevent the region from driving valid result data or
+accepting input. Hold safe static-side handshake values.
+
+LOAD: JTAG for initial bring-up. ICAP controlled by static logic
+for intended integrated upload. Keep management path operational.
+
+CHECK: confirm successful configuration completion and integrity.
+Accept only bitstreams produced for this shell using the supported
+build process. CRC cannot prove shell compatibility or safety.
+
+INITIALIZE: use DFX-compatible reset/initialization; set processing
+clock while isolated, wait until stable, reset/flush transaction
+state and release reset synchronously. Release isolation only after
+the new region is ready. For Artix-7 RESET_AFTER_RECONFIG, observe
+the required clock-region/frame-aligned Pblock constraints.
+
+FAULT: keep isolation asserted; report the error if communication
+is available. Reload the known-good configuration if necessary.
+A processing reset alone does not repair configuration corruption.
+
+5. VALIDATION BEFORE PCB COMMITMENT
+-----------------------------------
+Use at least three representative workloads:
+- Streaming threshold/centroid or Sobel implementation
+- Frame-based operation such as frame differencing
+- Lightweight quantized CNN for the planned classification demo
+
+Record for each:
+  Resource / timing             Observed
+  LUT, FF, DSP48, BRAM           ______________
+  Actual clock / timing slack    ______________
+  FIFO peak occupancy            ______________
+  Processing latency             ______________
+  End-to-end latency             ______________
+  Sustained FPS                  ______________
+  Estimated power                ______________
+
+Pass criteria:
+- Correct reference outputs for representative test frames.
+- Fits the legal DFX partition and passes DRC/compatibility checks.
+- Meets timing at the supported processing clock.
+- No dropped accepted frames or corrupted outputs during stalls.
+- Sustains 30 FPS for the intended demonstration workload and
+  agreed external transport; measure 50 FPS stretch separately.
+
+6. INTERFACE / FAULT TESTS
+-------------------------
+[ ] In/out ready stalls including long stalls.
+[ ] Consecutive valid transfers and intermittent input.
+[ ] SOF/EOF valid under backpressure; exact 76,800 accepted pixels.
+[ ] Early EOF, missing EOF, unexpected SOF and incomplete frame.
+[ ] Correct zero-byte and multiword results, final partial word.
+[ ] Malformed output length/last and stuck processing.
+[ ] Async FIFO pointer/occupancy behavior at differing clock ratios.
+[ ] Coordinated FIFO resets and reset releases in each domain.
+[ ] Reconfigure between frames; attempt during processing.
+[ ] Invalid/incomplete upload; isolation remains active on failure.
+[ ] Repeated workload changes and return to known-good workload.
+[ ] Check actual static memory usage and user partition capacity.
+
+Reference: AMD UG909 (Dynamic Function eXchange), 7 Series checklist
+and reset-after-reconfiguration sections. See decision log for links.

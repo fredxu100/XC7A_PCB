@@ -1,0 +1,304 @@
+FPGA ACCELERATOR - RECONFIGURABLE REGION
+Design decision log
+Rev 0.1 - 12/31/2026
+
+-------------------------
+ARCHITECTURE: USER-DEFINED RTL
+-------------------------
+
+Input parsing, image preprocessing, output formatting and board
+management are part of the static FPGA design. The user supplies
+the processing hardware (NN, CV, or other image-processing RTL).
+
+- Avoids implementing separate permanent NN and CV engines.
+- Allows algorithms that were not anticipated in the board design.
+- User logic must fit the fixed interfaces, resources and timing
+  constraints of the reconfigurable region.
+
+Partial reconfiguration will be used to replace this region without
+replacing the static design. This is not a security boundary.
+
+-------------------------
+IMAGE RESOLUTION: 320x240
+-------------------------
+
+Designed for lightweight embedded vision algorithms and NNs.
+Example starting resolutions for CV workloads:
+
+- Thresholding: 80x60 to 160x120
+- Color blob detection: 160x120 to 320x240
+- Sobel/Canny filtering: 160x120 to 320x240
+- Frame differencing: 80x60 to 160x120
+- Contour detection: 160x120 to 320x240
+- AprilTag detection: 160x120 to 320x240
+
+These are illustrative ranges, not proven minimum resolutions.
+320x240 preserves the initial camera's native resolution and is a
+reasonable baseline for the intended range of tasks.
+
+A 640x480 image contains 4x the pixels. A 160x120 image contains
+1/4 the pixels, but loses spatial information. We do not yet have a
+workload-specific reason to reduce the resolution below 320x240.
+
+NNs may resize or otherwise transform the input inside user logic.
+The selected resolution is not a universal NN input resolution.
+
+NOTE: REVIEW IMAGE RESOLUTION AGAINST ACTUAL NN/CV TASKS.
+
+-------------------------
+PIXEL FORMAT: RGB888
+-------------------------
+
+- Interleaved RGB, 8-bit unsigned per channel, range 0-255.
+- Row-major, top-left origin.
+- R = bits 23:16, G = bits 15:8, B = bits 7:0.
+
+RGB888 retains color and provides uniform channel widths. Grayscale
+would exclude color-based tasks. RGB565 uses less memory but has
+unequal channel precision. Expanding RGB565 to RGB888 does not
+recover information lost at the camera.
+
+Interleaved layout provides a complete pixel in one transfer.
+Planar layout may help certain NN implementations, but the user
+can rearrange data internally rather than making this a platform
+requirement. Quantization and normalization are workload-specific.
+
+-------------------------
+INPUT DATA WIDTH: 24 BITS
+-------------------------
+
+One pixel per successful transfer. 8-bit and 16-bit buses require
+pixel packing or multiple transfers. A padded 32-bit interface
+does not transfer more pixels per cycle than 24 bits.
+
+48-bit and wider interfaces can transfer multiple pixels per cycle,
+but require more parallel logic and wider routing. At 50 FPS, the
+required average rate is only 3.84 million pixels/sec (92.16 Mb/s).
+
+Example at 50 MHz with continuous transfers:
+8-bit byte stream: 4.608 ms/frame
+24-bit pixel stream: 1.536 ms/frame
+48-bit two-pixel stream: 0.768 ms/frame
+
+50 MHz is an example only, NOT a selected clock frequency.
+The extra parallelism is not justified until measured latency
+shows the input transfer to be a bottleneck.
+
+-------------------------
+DATA TRANSFER: STREAMING
+-------------------------
+
+Streaming allows processing to begin before the entire frame
+arrives. A mandatory memory-mapped frame buffer would delay tasks
+that only require sequential pixels and increase memory use.
+
+Workloads needing random access or several image passes may build
+their own memory buffers. Streaming is not inherently higher or
+lower throughput than memory-mapped access in every design.
+
+-------------------------
+FRAME METADATA AND BOUNDARIES
+-------------------------
+
+Resolution and pixel format are fixed at the processing boundary.
+Original camera resolution, format and other camera metadata are
+handled by the static region.
+
+Use SOF and EOF alongside the first and last accepted pixels.
+Maintain a 17-bit pixel counter at the static-side input boundary
+to check the expected frame length of 76,800 pixels.
+
+Fixed pixel counting alone is sufficient in normal operation, but
+SOF/EOF make synchronization explicit and aid malformed frame
+detection. No extra pixel transfer cycles are required. A timeout
+is still needed for incomplete or stalled frames.
+
+-------------------------
+FRAME CONCURRENCY: ONE FRAME IN FLIGHT
+-------------------------
+
+Meet the camera throughput requirement first (30 FPS target,
+50 FPS stretch), then minimize latency.
+
+Multiple frames in flight may improve throughput and hardware
+utilization but add tracking, overlapping state and memory
+management. Not required until measurements show a throughput issue.
+
+Pipelining and parallelism within an individual frame are allowed.
+Results follow input order. No frame ID is required at the region
+boundary; the MCU associates requests and responses in order.
+
+Each accepted frame receives one success or failure response when
+communication remains functional. On an unrecoverable fault, the
+MCU times out and both sides resynchronize.
+
+-------------------------
+OUTPUT DATA WIDTH: 32 BITS
+-------------------------
+
+A 32-bit stream can carry binary decisions, class indices,
+coordinates, confidence values and larger multiword results.
+
+Example: 100 detections at 12 bytes/detection require 1,200
+payload bytes, or 60 KB/s at 50 FPS. Wider output buses are not
+necessary for typical compact results.
+
+The output may exceed 32 bits; additional words follow the header.
+An output header must identify status and payload length in bytes.
+Result type is unnecessary because the MCU knows the loaded
+workload. Result format is defined by the workload author.
+
+No arbitrary maximum payload has been selected. A practical limit
+must be derived from memory, transport bandwidth and timeout needs.
+Header field sizes and final-word packing are not finalized.
+
+-------------------------
+HANDSHAKING: VALID/READY + FIFO (BOTH SIDES)
+-------------------------
+
+Handshaking is needed even with synchronous logic because modules
+can stall or produce data at different rates.
+
+Valid/ready permits a transfer on every clock when both are high.
+A simple non-pipelined request/acknowledge protocol would add
+handshake cycles. Credit-based schemes add unnecessary complexity.
+
+FIFOs absorb temporary rate mismatches and burst transfers, and
+provide buffering for the clock-domain crossings. A full FIFO
+asserts backpressure; it cannot fix a sustained rate mismatch.
+
+Initial sizing candidate: 512 entries on each side.
+Input data alone = 1.5 KiB; output data alone = 2 KiB.
+Actual size includes sidebands and FPGA BRAM packing.
+
+Depth must be verified from worst-case burst/stall behavior,
+clock rates, in-flight transfers and measured occupancy.
+The 512-entry value is a starting point, not a final requirement.
+
+-------------------------
+CLOCK DOMAINS
+-------------------------
+
+Use independent processing and static clock domains. Both crossing
+interfaces use asynchronous FIFOs, including frame/result markers.
+
+Allow the static region to select a supported processing frequency
+for the workload, subject to timing closure. Change frequency only
+while processing is stopped and the region is isolated.
+
+This allows user RTL to operate at a suitable frequency rather
+than being limited by the preprocessing/communication clock.
+CDC has its own latency and verification overhead.
+
+If time is limited, reduce to one fixed processing frequency or
+one common clock domain. No frequency has been finalized.
+
+-------------------------
+RESET: GLOBAL PROCESSING RESET
+-------------------------
+
+Independent subsystem fault recovery is not needed for this
+prototype. On an unrecoverable processing error, report failure,
+discard outstanding work and reset/restart processing.
+
+Reset release must be synchronized in each clock domain. Reset
+both sides of asynchronous FIFOs using a coordinated procedure.
+
+Local region reset/isolation remains necessary for reconfiguration.
+A logic reset is not a replacement for reloading corrupt FPGA
+configuration. Keep the management path alive long enough to
+report the error or perform recovery.
+
+-------------------------
+PARAMETERS: COMPILE TIME
+-------------------------
+
+NN weights, thresholds and filter coefficients are compiled into
+user hardware. No dedicated runtime parameter/model-loading
+interface is needed in the initial revision.
+
+Users are expected to verify their workload beforehand. This
+avoids additional configuration registers, transfer logic, CDC
+and tests. Changing even a threshold requires a new compiled
+workload and reconfiguration.
+
+-------------------------
+MEMORY: INTERNAL FPGA ONLY
+-------------------------
+
+Streaming CV commonly uses small line buffers or accumulators.
+A complete 320x240 RGB888 frame uses 225 KiB. A grayscale frame
+uses 75 KiB. NN weights and feature maps may require much more:
+a 160x120x16 INT8 feature map alone uses 300 KiB.
+
+Favor a larger FPGA rather than adding external DDR/SRAM,
+controllers, shared-memory arbitration and PCB routing.
+
+Preferred candidate: XC7A200T, 1,642.5 KiB nominal BRAM.
+XC7A100T has 607.5 KiB. Previous quantity-one price estimates
+were $275.99 vs $181.61, a difference of $94.38. Prices/stock
+must be checked before ordering.
+
+NOTE: VERIFY REPRESENTATIVE NN WORKLOADS BEFORE PCB COMMITMENT.
+
+-------------------------
+RESOURCE ALLOCATION: PROVISIONAL
+-------------------------
+
+XC7A200T             Total       User target    Remaining
+LUTs                 134,600      96,000         38,600
+Flip-flops           269,200     192,000         77,200
+DSP48E1                  740         512            228
+BRAM36 blocks            365         256            109
+Nominal BRAM (KiB)   1,642.5       1,152          490.5
+
+Published binarized CNN examples use around 25k-42k LUTs.
+The larger user allocation leaves room for higher precision and
+parallelism, without claiming a particular NN will fit.
+
+A sample three-layer CNN (3x3 stride-2 layers, channels 3->16->32
+->64 at 320x240 input) requires about 52.53 million MACs/frame.
+At an illustrative 100 MHz, 512 fully utilized MAC lanes would
+take about 1.03 ms of ideal compute time versus 8.21 ms at 64
+lanes. Actual speed depends on mapping, memory and utilization.
+
+The BRAM target leaves about 490.5 KiB nominal for static buffers.
+This budget is a floorplanning target (roughly 70% for user logic),
+not a guaranteed partition or supported model size. Measure static
+utilization and route representative workloads before finalizing.
+
+-------------------------
+RECONFIGURATION: BETWEEN FRAMES
+-------------------------
+
+Stop accepting frames, finish the outstanding transaction,
+isolate the region, load a compatible partial bitstream, verify
+completion, initialize/reset, then release isolation.
+
+No need for hot swapping during image processing. Static region
+stays configured throughout the ordinary update.
+
+JTAG first for development; existing communication link to ICAP
+for the final prototype. On upload failure, keep the region
+isolated and reload a known-good configuration.
+
+User bitstreams must be built against the exact static shell and
+physical partition using the Vivado DFX flow. Interface compliance
+alone is not sufficient.
+
+-------------------------
+REFERENCE NOTES
+-------------------------
+AMD DS180 and UG474: Artix-7 resources.
+https://docs.amd.com/api/khub/documents/2LByHkO~nSZXcei2D55fTg/content
+https://docs.amd.com/r/en-US/ug474_7Series_CLB/7-Series-FPGA-CLB-Resources
+
+MLPerf Tiny: example embedded vision model sizes, not FPGA RAM.
+https://datasets-benchmarks-proceedings.neurips.cc/paper_files/paper/2021/file/da4fb5c6e93e74d3df8527599fa62642-Paper-round1.pdf
+
+FINN BNN resource examples, Table 5:
+https://pmc.ncbi.nlm.nih.gov/articles/PMC10675041/
+
+AMD UG909: 7 Series DFX checklist, clock/reset and configuration.
+https://docs.amd.com/r/2024.2-English/ug909-vivado-partial-reconfiguration/Dynamic-Function-eXchange-Design-Checklist-7-Series
+https://docs.amd.com/r/2022.2-English/ug909-vivado-partial-reconfiguration/Apply-Reset-After-Reconfiguration

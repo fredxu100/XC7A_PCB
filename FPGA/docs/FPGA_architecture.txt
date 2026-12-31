@@ -1,0 +1,57 @@
+-------------------------
+BLACKBOX MODEL
+-------------------------
+
+INPUTS 
+- camera image inputs
+    - image data: camera frame from external MCU
+    - frame metadata: resolution, pixel format, frame ID
+- FPGA configuration  
+    - hardware configuration: compiled hardware config for reconfigurable region 
+        - NN, CV, etc
+        - MUST FIT THE IO SPECS FOR THE RECONFIG LOCATION
+    - control commands: changes FPGA state
+        - set_config, load_model, get_status
+        - multiplexing different inputs into one channel
+- clock/reset
+- Flow control: handshaking of data
+
+OUTPUTS
+- output bus: large byte bus for NN/CV outputs
+- output mode: how to intepret outupt bus
+- Status: current operations
+- Error reports: errors
+- Flow control: handshaking of data
+
+
+-------------------------
+ARCHITECTURE
+-------------------------
+
+FPGA consists of two regions: static infrastructure and user reconfigurable
+- static: packet parsing, buffering, preprocessing, output parsing, output
+- reconfigurable: NN, CV, takes in preprocessed data and must output in form of output
+
+Image data are transmitted from external MCU. Input recieves and preproceses
+
+Preprocessed image then trasnfered to reconfigurable computation
+Users are to upload their custom hardware configuration for their FPGA process
+
+Reconfigurable region then outputs to static output interface, then output to external MCU
+
+Flow control regulates data transfer between MCUs and FPGA. 
+Control command regulates what the FPGA input interface is to be used as
+Shared clock and reset
+
+Objective is to provide reusable FPGA acceleration platform where
+communication infrastructure, preprocessing, and results handling are predefined,
+while the computational hardware remains interchangable. 
+
+Modules/Block Architecture
+- Input interface: recieves all inputs
+- Data preprocessor: parses data, buffers, etc for the reconfigurable Block
+- Reconfigurable block: holds NN, CV, etc that user wants to use
+- Output processor: parses reconfigurabel block outupts for otuput interface
+- Output interface: connects to external MCU
+
+

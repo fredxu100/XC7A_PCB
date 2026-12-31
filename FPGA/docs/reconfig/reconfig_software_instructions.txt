@@ -1,0 +1,119 @@
+FPGA ACCELERATOR - RECONFIGURABLE REGION
+Software / MCU integration notes
+Rev 0.1 - 12/31/2026
+
+1. GENERAL
+----------
+MCU software sends camera images to the FPGA and reads the results.
+The FPGA's static logic converts the incoming image to RGB888,
+320x240. User algorithms can perform additional transformation.
+
+The MCU must know which workload is loaded and how that workload's
+result payload should be interpreted. The FPGA does not send a
+result type or frame ID in the processing interface.
+
+Do not assume the internal 24-bit input / 32-bit output buses
+are the physical USB or MCU interface. The board transport packet
+format is a separate specification and is not finalized.
+
+2. NORMAL OPERATION
+-------------------
+1) Confirm the FPGA has a valid workload and is ready.
+2) Supply image data and camera metadata in the agreed external
+   packet format (original resolution, pixel format, etc.).
+3) Honor transport flow control. Do not send an additional
+   processing transaction before the prior one completes.
+4) Receive a result header.
+5) Read status and payload length; check that length is valid.
+6) Read exactly the specified number of payload bytes.
+7) Interpret the payload using the loaded workload's format.
+8) Start the next frame once the transaction has completed.
+
+A workload processing error returns a compact error response
+rather than a normal result payload. A response is associated
+with the current frame by order, not by an explicit frame ID.
+
+A capture may be queued locally on the MCU while processing, but
+do not silently introduce overlapping FPGA transactions.
+
+3. RESULT PROTOCOL (LOGICAL)
+----------------------------
+HEADER: status, payload length in bytes
+PAYLOAD: variable length, user-defined
+
+Example (illustrative values only; not wire encoding):
+  Success, length=4, payload=one 32-bit classification index
+  Success, length=12, payload=one detection record
+  Failure, length=0, payload=none
+
+An empty successful result and an error are distinguished by
+status. Do not infer success solely from payload size.
+
+External byte order, header sizes, exact status values, allowable
+lengths, packet framing and checksums must be agreed before
+writing the final parser. The internal 32-bit stream may include
+padding on its last word, which the static formatter handles.
+
+Do not allocate arbitrary amounts of memory based on an unchecked
+payload length. Enforce the agreed maximum for the loaded workload
+and transport. The maximum itself is TBD.
+
+4. ERROR HANDLING
+-----------------
+If a failure response is received, mark that frame as failed.
+If no complete response arrives by the agreed timeout, or the
+response is malformed/truncated, stop sending frames, discard
+partial data, and request processing reset/resynchronization.
+
+Do not treat bytes remaining from the failed response as a new
+packet. Resume only when the device confirms a known idle/ready
+state and the host's pending transaction state is cleared.
+
+Exact reset command and timeout behavior will be defined in the
+external transport specification.
+
+5. LOADING A NEW WORKLOAD
+-------------------------
+- Stop sending new frames and finish outstanding transactions.
+- Use a partial bitstream built for the board's exact static shell.
+- During development use JTAG. Final prototype is intended to
+  accept the partial bitstream over the board communication link.
+- Request reconfiguration, upload the file as required, and wait
+  for confirmed completion and ready status before sending images.
+- On failure, do not send more images. Recover by reloading a
+  known-good compatible configuration.
+- Update the host-side payload decoder to match the loaded
+  workload. No automatic runtime model/type discovery is required.
+
+NN weights and algorithm parameters are compile-time constants.
+There is no runtime API for loading weights or changing thresholds
+in this revision.
+
+6. HANDOFF FROM WORKLOAD AUTHOR
+------------------------------
+For each workload obtain:
+- Workload name/version and compatible FPGA shell version
+- Compiled partial bitstream
+- Required clock setting (once supported settings are finalized)
+- Expected result payload layout, units and byte ordering
+- Maximum expected payload length
+- Expected processing time / timeout requirement
+- Reference test images and expected outputs
+
+Example workload output:
+  4-class classifier: 32-bit unsigned class index, values 0-3
+  Color centroid: two 16-bit unsigned coordinates, x and y
+
+These are examples, not mandatory payload definitions.
+
+7. SOFTWARE TESTS
+-----------------
+[ ] Decode one-word, multiword and empty results.
+[ ] Decode a result with a non-multiple-of-four byte length.
+[ ] Handle a failure response followed by a later success.
+[ ] Handle missing, malformed and truncated responses.
+[ ] Confirm that reset clears host and FPGA pending transactions.
+[ ] Reject invalid lengths without excessive memory allocation.
+[ ] Test backpressure, slow links and repeated frames.
+[ ] Load a second workload and use its correct result decoder.
+[ ] Measure end-to-end throughput and latency at 30/50 FPS.
