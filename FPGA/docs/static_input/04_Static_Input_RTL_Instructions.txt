@@ -1,0 +1,175 @@
+FPGA ACCELERATOR - STATIC INPUT AND PREPROCESSING
+RTL integration and verification notes
+Rev 0.1 - 2027-01-01
+
+1. DEVELOPMENT PARTITION
+------------------------
+Implement communication and preprocessing as separate functional
+subsystems in the static region. No prescribed submodule hierarchy;
+the following division is an integration guide:
+
+Input interface:
+- Bridge FIFO adapter and byte stream generation.
+- Application message parse/dispatch; validate image metadata.
+- Compute and track exact source payload length.
+- Route a valid image to the preprocessor, and control/bitstream
+  traffic to the management path.
+- Handle flow control, transaction completion and input errors.
+
+Preprocessor:
+- Full-frame raw image memory and control.
+- Pixel unpacking and conversion.
+- Nearest-neighbor stretch to fixed 320x240.
+- Output pixel generation with internal frame markers and valid/ready.
+
+Integration:
+USB FIFO -> input interface -> preprocessor -> async input FIFO
+-> reconfigurable region. Management/reconfiguration is separate and
+must remain recoverable during faults.
+
+2. INPUT INTERFACE / FRAME BUFFER
+--------------------------------
+Accept the six-byte image header (type, format, width LE, height LE).
+Validate dimensions in 1..640 by 1..480 inclusive, supported format and
+message type before allowing writes into the frame buffer. Compute
+expected bytes W*H*BPP without overflow; maximum 921,600.
+Exact field codes are TBD. Multi-byte fields can straddle USB/FIFO
+word boundaries: parsing must not assume transfer alignment or padding.
+Only advance byte counter or memory address on accepted input bytes.
+
+Full-frame buffer selected for first implementation. Receive/validate
+the complete input before releasing standardized output pixels.
+Avoid allocating a second full output-frame store without a specific
+need. Packed input format vs wider memory representation is an
+implementation choice, but physical BRAM use must be included in sizing.
+No silent truncation, overwrite, or acceptance of a new frame while an
+earlier transaction is outstanding.
+
+The USB bridge adapter is controller-specific and may need CDC or
+byte-lane unpacking. Use its documented FIFO control/flag semantics.
+Keep the internal parser independent of controller bus width wherever
+practical; 8/16-bit bus width was discussed but not specified.
+
+3. RESIZE AND FORMAT CONVERSION
+-------------------------------
+Target: 320x240, 24-bit RGB888, top-left row-major. Nearest-neighbor
+independent X/Y stretch. No output letterboxing or cropping.
+RGB888 direct; grayscale replicate; RGB565 decode then expand channels.
+For deterministic tests finalize rounding/expansion before interface
+release. A simple candidate reference (not frozen):
+  sx = floor(x_out * W / 320)
+  sy = floor(y_out * H / 240)
+  source_pixel = raw_frame[sy * W + sx]
+  R8 = {R5,R5[4:2]}; G8 = {G6,G6[5:4]}; B8 = {B5,B5[4:2]}
+The bit-replication expressions are illustrative SystemVerilog
+notation, not a mandated implementation. Counters/accumulators,
+precomputed steps or address logic may avoid costly general division.
+Validate extrema, source index bounds, unity scaling and odd ratios.
+
+Use input buffer random access; emit resized pixels as generated.
+Use the existing user-boundary stream contract, including stable data
+and SOF/EOF while stalled, valid independent of ready, exactly 76,800
+accepted output pixels. Pixel 0 carries SOF; pixel 76,799 carries EOF.
+Check output frame count and marker consistency; do not reproduce
+external metadata or external frame markers in the fixed user stream.
+Release the input buffer only when safely no longer needed; maintain
+the global single-frame transaction rule through result completion.
+
+4. CLOCKING, BACKPRESSURE AND RECOVERY
+-------------------------------------
+Common static clock for parser, memory controller and preprocessor.
+USB FIFO clock may be independent if required by bridge hardware.
+Resolve crossing with appropriate FIFO/handshake architecture; do not
+cross independent raw valid/ready or multibit data through individual
+synchronizers. Maintain static-to-processing async pixel FIFO, including
+sidebands, and the previously agreed output async FIFO.
+
+Implement lossless backpressure from user region through preprocessing
+and bridge where relevant. Full-frame buffering decouples initial USB
+arrival from resizing, but a full buffer/occupied transaction must stop
+new image acceptance. Respect bridge flags/latencies and in-flight
+reads/writes when sizing any additional buffers.
+No added FIFO is mandatory between same-clock static modules.
+
+Simple transaction handling: validate, accept and count, process,
+wait for result completion or error, return to idle.
+Timeout on incomplete input/stall; do not release incomplete frames.
+A malformed header or interrupted stream may leave byte alignment
+unknown. Abort and resynchronize with host; never scan arbitrary
+image bytes for a supposed header. Exact recovery path must be agreed
+with USB firmware (e.g., a separately accessible control action is
+a candidate, not a selected implementation). Additional bytes can only
+be classified as invalid when the application transaction contract
+makes that clear.
+Coordinate processing reset and FIFO flush across both clock domains.
+Management must stay alive long enough to report/recover. Follow
+separate DFX isolation/reset and bitstream validation requirements.
+
+5. RESOURCE / DEVICE SELECTION
+------------------------------
+Measure static architecture against representative configurations,
+not a fixed percentage. Raw worst case: 640x480 RGB888 = 900 KiB.
+Include BRAM block packing, address width, USB/FIFO storage, management,
+other static functions, LUT/FF/DSP usage, I/O, clocks and power.
+Earlier XC7A200T estimate: 1,642.5 KiB nominal BRAM, provisional static
+share 490.5 KiB; cannot fit this maximum frame within that allocation.
+Select actual FPGA/package and legal DFX partition after combining
+static measurements with representative user kernels (streaming CV,
+frame-based CV and quantized CNN), timing, power and headroom. Respect
+BOM target $500/ceiling $1,000 (components only). If fit/cost fails,
+review memory packing, streaming preprocessing, resolution limits or
+device/partition choice; do not silently reduce specifications.
+
+6. VERIFICATION PLAN
+--------------------
+Unit tests:
+[ ] Parse header across arbitrary byte/word/chunk boundaries.
+[ ] Validate type, format, 0 and out-of-range dimensions.
+[ ] Verify max byte counts and arithmetic overflow prevention.
+[ ] Decode RGB565 known red/green/blue/white/black, RGB888 color
+    ordering and gray replication; compare exact selected expansion.
+[ ] Resize unity, up/downscale, odd widths/heights, extreme aspect
+    ratios, 1x1, 640x480. Compare every output against reference.
+[ ] Assert no user pixels emitted before complete validated input.
+[ ] Confirm all addresses valid and exact 76,800 output transfers.
+[ ] Stalls at first/last pixels, mid-frame and long backpressure;
+    stable valid/data/markers and no transfer duplication/loss.
+[ ] Incomplete/truncated/invalid stream, timeout and next good frame.
+[ ] Verify malformed/extra bytes handled per transaction framing.
+[ ] Verify only one frame is accepted until result or recovery.
+[ ] Confirm image/management dispatch and reconfiguration exclusion.
+
+Integration tests:
+[ ] Exercise actual bridge FIFO flags/control and transfer directions.
+[ ] Ensure no overflow from USB or in-flight interface accesses.
+[ ] Test CDC with different clock ratios and coordinated reset.
+[ ] Check recovery while input is partial or output stalled; host
+    and static/user region return to synchronized idle.
+[ ] Validate repeated images and multiple supported workloads.
+[ ] Verify FS fallback and HS operation with intended host/cabling.
+[ ] Verify DFX boundary compatibility and legal routed partition.
+[ ] Measure static and user resource utilization, timing and power.
+
+Performance acceptance:
+- Correct images across supported formats and dimensions.
+- Demonstrate native 320x240 at 30 FPS with intended host/workload,
+  and measure 50 FPS stretch; report host and transport conditions.
+- Record transfer, buffer completion, preprocessing, user processing
+  and full end-to-end transaction latency separately.
+- Record BRAM/LUT/FF/DSP usage, FIFO high-water marks and timing slack.
+- No dropped accepted pixels/frames or invalid committed results.
+
+7. FUTURE OPTIMIZATION
+----------------------
+Prototype streaming nearest-neighbor resize with line buffering.
+Compare measured latency, BRAM, throughput, timing and verification
+complexity against the full-frame baseline before changing architecture.
+
+8. OPEN IMPLEMENTATION DETAILS
+------------------------------
+Exact module RTL hierarchy, port names, data encodings, RGB565
+expansion/sample convention, control FSM, storage organization,
+controller interface width, frequency, FIFO depths, timeout/status and
+reset semantics are engineering tasks, not additional architectural
+decisions. Freeze the external and inter-module contracts before
+integrating implementations from multiple developers.

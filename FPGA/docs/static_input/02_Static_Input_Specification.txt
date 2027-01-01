@@ -1,0 +1,180 @@
+FPGA ACCELERATOR - STATIC INPUT AND PREPROCESSING
+Architecture and interface specification
+Rev 0.1 - 2027-01-01
+Status: approved architectural baseline; not a released wire/RTL contract.
+
+1. SCOPE
+--------
+External MCU/PC -> USB device controller -> controller FIFO interface
+-> static input interface -> preprocessor -> async pixel FIFO
+-> reconfigurable user region.
+
+Management/reconfiguration traffic is dispatched separately from the
+image preprocessing path. Output formatting and user RTL implementation
+are outside this specification except for integration requirements.
+
+2. FUNCTIONAL REQUIREMENTS
+--------------------------
+External transport: USB 2.0 High Speed, Full Speed compatibility;
+bulk image transfers; external host, accelerator device. A dedicated
+USB controller with parallel FIFO connection to FPGA is intended.
+Controller part, bus width, pin interface and clock TBD.
+
+Input interface:
+- Receive data from the USB controller and honor its flow control.
+- Parse the message discriminator and associated metadata.
+- Route images to preprocessing and management/bitstreams to the
+  appropriate management function.
+- Validate supported format, dimension bounds and expected byte count.
+- Manage one accepted frame transaction at a time; reject or defer new
+  transactions until the system is ready.
+- Complete input framing or handle error/timeout recovery.
+
+Preprocessor:
+- Retain the complete raw frame in internal memory before resizing.
+- Normalize supported pixels to RGB888.
+- Resize to 320x240 via nearest-neighbor stretching.
+- Generate a fixed 24-bit output pixel stream with internal frame
+  sidebands, under valid/ready backpressure.
+- No application-specific filtering, quantization, model loading or
+  runtime processing configuration is required.
+
+3. APPLICATION IMAGE PACKET
+--------------------------
+Image packet logical order:
+  TYPE       1 byte    Image message discriminator
+  FORMAT     1 byte    RGB565, RGB888 or GRAY8
+  WIDTH      2 bytes   Unsigned little-endian, 1..640
+  HEIGHT     2 bytes   Unsigned little-endian, 1..480
+  PIXELS     N bytes   Tightly packed row-major image
+
+Header size: 6 bytes (including TYPE). Field order above follows the
+discussion layout; exact TYPE/FORMAT numeric codes are TBD.
+N = WIDTH * HEIGHT * bytes_per_pixel(FORMAT).
+Count in bytes, not USB packets; maximum N = 921,600 bytes.
+No explicit IMAGE payload length, external SOF/EOF, frame ID, timestamp
+or output dimensions. Do not rely on physical USB packet boundaries
+to locate application headers. No row padding or file/container header.
+
+Format    Bytes/pixel    Packing
+RGB565        2          Low byte then high byte; R[15:11], G[10:5],
+                         B[4:0] of the assembled 16-bit unsigned word.
+RGB888        3          R, G, B, unsigned 8-bit each.
+GRAY8         1          Unsigned intensity; replicate to R,G,B.
+Pixel order: top-left origin, row-major; RGB channels interleaved.
+
+For management and reconfiguration messages, framing is separate from
+image-specific metadata. Exact command types, bitstream length encoding,
+control path and recovery protocol are TBD. No runtime model/parameter
+message is required by the initial reconfigurable-region design.
+
+4. PREPROCESSING
+----------------
+Supported width: 1..640 inclusive.
+Supported height: 1..480 inclusive, independent of width.
+Output: 320x240, 24-bit unsigned RGB888 (R[23:16], G[15:8], B[7:0]).
+Output ordering: top-left origin and row-major.
+Resize: nearest neighbor, independent X/Y stretching; no crop/padding.
+At 320x240 dimensions, no spatial resizing is necessary.
+GRAY8 expands to (I,I,I); RGB888 passes through; RGB565 expands to
+8-bit channels. Exact deterministic expansion rule and nearest-neighbor
+sample convention should be agreed with the reference software before
+RTL release (illustrative convention: floor(x*W/320), floor(y*H/240)).
+The engineer may choose the internal storage packing and arithmetic
+implementation; no external change in pixel contract is permitted.
+
+Full-frame input buffer: accept and validate complete input before
+starting output. Buffering at original resolution is the baseline;
+one frame in flight, no ping-pong requirement. Full-frame output storage
+is not required; resized pixels may be emitted directly as read/formed.
+Use internal FPGA memory; exact BRAM organization is open. Streaming
+resize is reserved for evaluation in a future iteration.
+
+5. PREPROCESSOR OUTPUT / USER-REGION INTERFACE
+----------------------------------------------
+Inherit the reconfigurable-region input specification of 2026-12-31:
+- One 24-bit RGB888 pixel per accepted transfer.
+- Exactly 76,800 pixels per standardized output frame.
+- Valid/ready handshaking; advance only on accepted transfers.
+- Internal SOF and EOF accompany first and last accepted pixels.
+- Data and markers remain stable under backpressure.
+- Static independent pixel-count/marker checks where applicable.
+- Async FIFO carries pixel data and associated markers across the
+  static-to-processing clock boundary. The FIFO read side obeys the
+  user-region clock convention.
+- The preprocessor must not send original image metadata to user RTL;
+  its input resolution and format are fixed.
+
+Illustrative user-region port names (from earlier baseline):
+in_data[23:0], in_valid, in_ready, in_sof, in_eof, clk_proc, rst_proc.
+The preprocessor writes the corresponding FIFO in the static domain.
+Reset polarity, final port names and clock frequencies are open.
+
+6. CLOCK, FLOW CONTROL AND RESET
+--------------------------------
+Common clock for static parser, preprocessor and frame-buffer control.
+The USB FIFO interface may have its own controller-supplied clock;
+perform CDC only when necessary. Do not cross unsynchronized
+multi-bit buses or raw handshakes between unrelated clocks.
+Preserve the existing async FIFOs on both sides of the reconfigurable
+region. Prior 512-entry per-side depth was provisional, not finalized.
+No extra CDC FIFO is mandated between same-clock static modules.
+
+The static control path must ensure USB reception cannot overrun
+buffers, and downstream stalls never cause pixel loss or state
+advancement without a transfer. Coordinate FIFO flush/reset across
+domains. Global processing reset is the baseline recovery mechanism;
+keep management available to complete recovery. Local isolation/reset
+during DFX remains necessary, as specified in the reconfig documents.
+
+7. PERFORMANCE AND MEMORY
+-------------------------
+Performance baseline: 320x240 input, 30 FPS target; 50 FPS stretch,
+with supported host/transport and representative workload.
+Frame budget = 33.33 ms / 20.00 ms respectively; minimize latency
+after meeting throughput. One transaction includes reception,
+preprocessing, user processing and result delivery. With full-frame
+input buffering, receive and resize do not overlap for a frame;
+resizing and downstream processing may overlap through the FIFO.
+Do not claim transfer-only FPS as measured end-to-end FPS.
+
+RGB888 internal output: 55.296 Mb/s at 30 FPS, 92.16 Mb/s at 50 FPS;
+pixel rates 2.304 and 3.84 MP/s respectively.
+External 320x240 rates depend on format (see decision log). Larger
+input sizes and FS links are supported but no universal FPS guarantee.
+
+Raw maximum frame storage: 921,600 bytes = 900 KiB for RGB888.
+RGB565 614,400 bytes = 600 KiB; GRAY8 307,200 bytes = 300 KiB.
+Physical BRAM utilization may exceed packed byte count.
+Device/partition selected after static and representative user
+workload sizing, with headroom. The earlier XC7A200T and 70/30
+provisional allocation are not frozen; its prior static BRAM target
+is insufficient for the maximum input frame.
+
+8. ERRORS AND RECOVERY
+----------------------
+Reject unsupported type/format, invalid dimensions, malformed or
+incomplete payloads; use timeout if reception/processing stalls.
+Do not release an invalid frame to user RTL. Report a compact failure
+status when communication remains available. For lost stream framing
+or interrupted transactions, stop, discard pending data, reset/flush
+processing state and explicitly resynchronize before accepting another
+frame. Do not attempt blind header scanning in arbitrary pixel data.
+Overlength data is detectable only where transaction-state/boundary
+information establishes that extra bytes are invalid; USB packets
+alone do not establish image boundaries. Specify a host/device
+resynchronization method before release. Link CRC/retries are relied on
+for USB; no separate image application CRC.
+Timeouts, status encoding and reset/abort command semantics TBD.
+
+9. INTERFACE FREEZE / VALIDATION
+--------------------------------
+Open implementation items (not new architectural requirements):
+[ ] USB controller, bus width, clock and timing; host/FS profiles.
+[ ] Exact message/format/status code points and recovery behavior.
+[ ] Precise RGB565 expansion and nearest-neighbor sampling reference.
+[ ] Module ports, storage packing, address scheme, reset convention.
+[ ] FIFO depths, clock frequencies, static and DFX resource sizing.
+[ ] Measure end-to-end 30 FPS target and 50 FPS stretch.
+No mandatory internal FSM hierarchy or arbitrary numerical port
+sizes are assigned beyond the externally agreed data contracts.

@@ -1,0 +1,123 @@
+FPGA ACCELERATOR - STATIC INPUT AND PREPROCESSING
+Software / MCU integration instructions
+Rev 0.1 - 2027-01-01
+Status: architecture-level handoff, not released wire protocol.
+
+1. HOST RESPONSIBILITIES
+------------------------
+The MCU (or PC during development) acts as USB host. The accelerator is
+the USB device. Configure the bulk endpoints once the USB controller
+firmware and device descriptors are finalized. Use an HS-capable host
+for full-performance raw image operation. FS is supported at a lower
+data rate; do not assume it can sustain even native 320x240 at 30 FPS.
+Camera capture speed, host memory/DMA and USB throughput must be tested.
+
+Capture or supply raw pixels in a supported format and resolution.
+The device owns format conversion and nearest-neighbor resizing.
+No need to implement resize on the host solely for normal supported
+inputs, although sending smaller images can reduce transport time.
+
+2. IMAGE MESSAGE CONSTRUCTION
+-----------------------------
+Logical packet, six-byte header:
+  byte 0    message type (image; numeric code TBD)
+  byte 1    pixel format (numeric code TBD)
+  bytes 2-3 image width, little-endian
+  bytes 4-5 image height, little-endian
+  bytes 6+  packed raw pixels
+
+Width 1..640; height 1..480. Pixel formats:
+RGB888: R,G,B bytes per pixel (unsigned).
+RGB565: two little-endian bytes; R5:G6:B5 in bits 15:11, 10:5, 4:0.
+GRAY8: one unsigned intensity byte per pixel.
+All rows in top-to-bottom order and pixels left-to-right; no padding.
+Strip file headers, compression and camera-specific padding/stride
+before uploading; convert unsupported formats on the host if needed.
+
+N = width * height * bytes_per_pixel; enforce exact N before send.
+No transmitted image length, SOF/EOF marker, frame ID or checksum.
+USB transfers may be chunked without changing application byte order;
+USB packet boundaries are not image boundaries.
+If using C/C++, serialize fields explicitly rather than sending a
+compiler-padded native struct. Byte values for TYPE/FORMAT are TBD.
+
+Illustrative, not executable wire bytes:
+320x240 RGB565 -> width 0x0140, height 0x00F0.
+Header: [TYPE_IMAGE, FORMAT_RGB565, 0x40, 0x01, 0xF0, 0x00]
+Payload: 153,600 bytes, total logical message 153,606 bytes.
+
+3. NORMAL TRANSACTION
+---------------------
+1) Confirm device ready and compatible workload loaded.
+2) Validate dimensions/format/size; serialize the six-byte header.
+3) Send header and image bytes on shared bulk input endpoint.
+4) Honor host/controller flow control; wait for complete response.
+5) Decode the result/status using the output protocol and workload
+   author instructions (output encoding is specified separately).
+6) Start the next image only after the previous transaction completes.
+
+Capture may occur locally on the MCU, but do not send a second frame
+to the accelerator before the previous transaction is complete.
+No frame ID is expected; input/result association is in order.
+
+Preprocessing emits 320x240 RGB888 independent of source dimensions.
+For non-4:3 inputs, stretching changes object proportions: train/test
+workloads accordingly. Coordinate outputs are in standardized image
+coordinates unless the workload defines otherwise. Host may map them
+back to original coordinates using original dimensions and the agreed
+sampling convention. This does not restore lost detail.
+
+4. MANAGEMENT / RECONFIGURATION
+--------------------------------
+The same bulk input endpoint can carry separately identified image,
+management and reconfiguration messages. Do not send a bitstream
+during image processing. Finish or abort/resynchronize the current
+transaction before loading a compatible partial bitstream.
+Follow the existing reconfigurable-region software notes for workload
+handoff, DFX compatibility and ready status. Runtime weights and
+algorithm parameter uploads are not required for this baseline.
+Management command and bitstream message encoding are TBD.
+Recovery may need a control path that stays available when bulk
+reception is stalled; do not assume a command appended to a partial
+image can be safely recognized.
+
+5. ERROR BEHAVIOR
+-----------------
+A valid failure response marks the outstanding frame as failed.
+On USB failure, incomplete send, malformed response or timeout:
+- Stop sending further frame data.
+- Discard local pending transaction bytes/results.
+- Use the agreed abort/reset/resync path; wait for explicit ready.
+- Do not append the next frame header to an incomplete image payload.
+- Do not attempt to identify arbitrary header byte patterns within
+  image data to recover synchronization.
+Exact timeout, result status, USB recovery commands and ready indication
+will be finalized jointly with device firmware/RTL.
+
+6. PERFORMANCE / TESTS
+-----------------------
+Minimum external payload rates at 320x240:
+             30 FPS       50 FPS
+GRAY8        2.304 MB/s   3.840 MB/s
+RGB565       4.608 MB/s   7.680 MB/s
+RGB888       6.912 MB/s  11.520 MB/s
+
+These do not account for capture, headers, USB overhead, full-frame
+buffering, resize, user workload or result time. Use measured actual
+end-to-end latency and sustained FPS as acceptance metrics.
+
+[ ] Send each supported format, including known color/channel patterns.
+[ ] Send 1x1, 160x120, 320x240, 640x480 and odd/asymmetric dimensions.
+[ ] Compare resized results to agreed nearest-neighbor reference.
+[ ] Verify exact byte count, little-endian metadata and RGB565 packing.
+[ ] Exercise arbitrary USB chunking and short/incomplete payloads.
+[ ] Check unsupported format/type and invalid dimensions.
+[ ] Validate timeout/reset and next valid transaction recovery.
+[ ] Check one-frame ordering and failure response handling.
+[ ] Test HS and FS hosts separately; document supported FPS profiles.
+[ ] Measure native 320x240 end-to-end 30 FPS and 50 FPS stretch.
+[ ] Exercise reconfiguration between frames on the supported control path.
+
+Open before deployment: numeric code points, actual USB descriptors and
+endpoints, error/status protocol, transfer timeout, reset/resync
+procedure, exact reference pixel math and controller/host validation.
